@@ -1,37 +1,55 @@
-# --- Variables ---
-# Define the C++ compiler. 
-CXX = g++-15
+# Default to clang++ unless CXX was overridden via environment or command line
+ifeq ($(origin CXX),default)
+CXX := clang++
+endif
+CXX ?= clang++
 
-# Define our compilation flags
-# -O3 = High optimizations
-# -std=c++17 = C++17 standard
-# -g = Include debug symbols
-CXXFLAGS = -O3 -std=c++17 -g
+# Shared optimisation flags across all four targets for fair comparisons
+CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra
+PYTHON ?= python3
+BUILD_DIR := build
 
-# --- Targets ---
+UNAME_M := $(shell uname -m)
+IS_ARM64 := $(filter arm64 aarch64,$(UNAME_M))
 
-# The 'all' target is the default.
-# Type 'make all' or just 'make' to run this.
-all: base/pricer threaded/pricer_threaded SIMD/pricer_neon
+TARGETS := $(BUILD_DIR)/pricer $(BUILD_DIR)/pricer_threaded
 
-# Rule to build the 'base' executable
-base/pricer: base/pricer.cpp
-	$(CXX) $(CXXFLAGS) base/pricer.cpp -o base/pricer
+ifneq ($(IS_ARM64),)
+ifndef SLEEF_PREFIX
+SLEEF_PREFIX := $(shell brew --prefix sleef 2>/dev/null || echo /opt/homebrew/opt/sleef)
+endif
+TARGETS += $(BUILD_DIR)/pricer_neon $(BUILD_DIR)/pricer_neon_fully_vectorized
+endif
 
-# Rule to build the 'threaded' executable
-threaded/pricer_threaded: threaded/pricer_threaded.cpp
-	$(CXX) $(CXXFLAGS) threaded/pricer_threaded.cpp -o threaded/pricer_threaded
+all: $(TARGETS)
+ifeq ($(IS_ARM64),)
+	@echo "Skipping ARM NEON SIMD targets on non-ARM architecture ($(UNAME_M))."
+endif
 
-# Rule to build the 'SIMD' executable
-SIMD/pricer_neon: SIMD/pricer_neon.cpp
-	$(CXX) $(CXXFLAGS) SIMD/pricer_neon.cpp -o SIMD/pricer_neon
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-# The 'clean' target.
-# Type 'make clean' to remove all built executables.
+$(BUILD_DIR)/pricer: base/pricer.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+$(BUILD_DIR)/pricer_threaded: threaded/pricer_threaded.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+ifneq ($(IS_ARM64),)
+$(BUILD_DIR)/pricer_neon: SIMD/pricer_neon.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+$(BUILD_DIR)/pricer_neon_fully_vectorized: SIMD/pricer_neon_fully_vectorized.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -pthread -I$(SLEEF_PREFIX)/include $< -L$(SLEEF_PREFIX)/lib -Wl,-rpath,$(SLEEF_PREFIX)/lib -lsleef -lm -o $@
+endif
+
+test: all
+	$(PYTHON) tests/test_prices.py
+
+bench: all
+	CXX="$(CXX)" $(PYTHON) scripts/bench.py
+
 clean:
-	rm -f base/pricer
-	rm -f threaded/pricer_threaded
-	rm -f SIMD/pricer_neon
+	rm -rf $(BUILD_DIR)
 
-# Phony targets aren't files. 'all' and 'clean' are just commands.
-.PHONY: all clean
+.PHONY: all test bench clean
