@@ -1,49 +1,99 @@
-//brew install sleef
+// brew install sleef
+// Build via `make` (builds into build/pricer_neon_fully_vectorized)
 
-//g++-15 -Ofast -march=armv8.4-a+simd -mcpu=apple-m3 -flto -funroll-loops \
-  -std=c++17 -pipe -fomit-frame-pointer \
-  pricer_neon_fully_vectorized.cpp -I/opt/homebrew/include -L/opt/homebrew/lib -lsleef -lm -o pricer
-// # Run it
-// ./pricer_neon_fully_vectorized
-
-#include <iostream>
-#include <vector>
-#include <cmath>
-#include <chrono>
-#include <thread>
-#include <random>
 #include <algorithm>
-#include <numeric>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <thread>
+#include <vector>
+
 #include <arm_neon.h>
-#include <cstring>
-// --- 1. INCLUDE THE SLEEF HEADER ---
 #include <sleef.h>
 
-/**
- * A simple 4-way parallel SIMD Pseudo-Random Number Generator (PRNG)
- * This is a xoshiro128+ generator, adapted for NEON.
- * It's fast and has good statistical properties.
- */
+namespace {
 
+inline std::uint64_t splitmix64(std::uint64_t &state) {
+    std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+bool parse_positive_int64(const char *s, std::int64_t &out) {
+    if (s == nullptr || s[0] < '0' || s[0] > '9') {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    long long val = std::strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val <= 0) {
+        return false;
+    }
+    out = static_cast<std::int64_t>(val);
+    return true;
+}
+
+bool parse_seed(const char *s, std::uint64_t &out) {
+    if (s == nullptr || s[0] < '0' || s[0] > '9') {
+        return false;
+    }
+    errno = 0;
+    char *end = nullptr;
+    unsigned long long val = std::strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') {
+        return false;
+    }
+    out = static_cast<std::uint64_t>(val);
+    return true;
+}
+
+struct ThreadResult {
+    double sum = 0.0;
+    double sum_sq = 0.0;
+};
+
+} // namespace
+
+/**
+ * 4-way parallel SIMD Pseudo-Random Number Generator (PRNG).
+ * Implements xoshiro128++ adapted for ARM NEON.
+ */
 struct PRNG_NEON
 {
     // Four parallel states, one for each "lane" of the SIMD register
     uint32x4_t s0, s1, s2, s3;
 
-    // Seed the generator with 4 different 32-bit seeds
-    PRNG_NEON(uint32_t seed)
+    // Seed all 4 lanes independently from (seed, thread_id) via splitmix64
+    PRNG_NEON(std::uint64_t seed, int thread_id)
     {
-        // Build four independent 32-bit seeds
-        uint32_t a = seed;
-        uint32_t b = seed * 1664525u + 1013904223u;
-        uint32_t c = seed ^ 0x9e3779b9u;
-        uint32_t d = seed * 1103515245u + 12345u;
+        std::uint64_t sm_state = seed ^ (static_cast<std::uint64_t>(thread_id) * 0x9e3779b97f4a7c15ULL);
+        sm_state = splitmix64(sm_state);
 
-        // Spread them to create 4 different seeds per lane
-        uint32_t s0_arr[4] = {a, a * 15485863u + 1, a * 32452843u + 2, a * 49979687u + 3};
-        uint32_t s1_arr[4] = {b, b * 15485863u + 5, b * 32452843u + 6, b * 49979687u + 7};
-        uint32_t s2_arr[4] = {c, c * 15485863u + 11, c * 32452843u + 12, c * 49979687u + 13};
-        uint32_t s3_arr[4] = {d, d * 15485863u + 17, d * 32452843u + 18, d * 49979687u + 19};
+        std::uint32_t s0_arr[4];
+        std::uint32_t s1_arr[4];
+        std::uint32_t s2_arr[4];
+        std::uint32_t s3_arr[4];
+
+        for (int lane = 0; lane < 4; ++lane)
+        {
+            std::uint64_t r0 = splitmix64(sm_state);
+            std::uint64_t r1 = splitmix64(sm_state);
+            s0_arr[lane] = static_cast<std::uint32_t>(r0);
+            s1_arr[lane] = static_cast<std::uint32_t>(r0 >> 32);
+            s2_arr[lane] = static_cast<std::uint32_t>(r1);
+            s3_arr[lane] = static_cast<std::uint32_t>(r1 >> 32);
+            if ((s0_arr[lane] | s1_arr[lane] | s2_arr[lane] | s3_arr[lane]) == 0u)
+            {
+                s0_arr[lane] = 1u;
+            }
+        }
 
         s0 = vld1q_u32(s0_arr);
         s1 = vld1q_u32(s1_arr);
@@ -51,96 +101,77 @@ struct PRNG_NEON
         s3 = vld1q_u32(s3_arr);
     }
 
-    // A helper for bitwise rotation
-    inline uint32x4_t rotl(const uint32x4_t x, int k)
+    // Compile-time shift rotation required by NEON immediate shift intrinsics
+    template <int K>
+    static inline uint32x4_t rotl(const uint32x4_t x)
     {
-        return vorrq_u32(vshlq_n_u32(x, k), vshrq_n_u32(x, 32 - k));
+        static_assert(K > 0 && K < 32, "Rotation shift must be in (0, 32)");
+        return vorrq_u32(vshlq_n_u32(x, K), vshrq_n_u32(x, 32 - K));
     }
 
-    // Generate 4 parallel random 32-bit integers
+    // Generate 4 parallel random 32-bit integers using xoshiro128++
     inline uint32x4_t next_u32()
     {
-        uint32x4_t const result = rotl(vaddq_u32(s0, s3), 7);
-        uint32x4_t const t = vshlq_n_u32(s1, 9);
+        const uint32x4_t result = vaddq_u32(rotl<7>(vaddq_u32(s0, s3)), s0);
+        const uint32x4_t t = vshlq_n_u32(s1, 9);
+
         s2 = veorq_u32(s2, s0);
         s3 = veorq_u32(s3, s1);
         s1 = veorq_u32(s1, s2);
         s0 = veorq_u32(s0, s3);
+
         s2 = veorq_u32(s2, t);
-        s3 = rotl(s3, 11);
+        s3 = rotl<11>(s3);
+
         return result;
     }
 
-    // Generate 4 parallel floats between [0, 1)
+    // Generate 4 parallel floats strictly in (0, 1):
+    // Maps the top 23 random bits to odd integers in {1, 3, ..., 2^24 - 1} * 2^-24,
+    // which lies in [2^-24, 1 - 2^-24] so 0.0f is never passed to log.
     inline float32x4_t next_float()
     {
-        // Get 4 random 32-bit ints
-        uint32x4_t u = next_u32();
-
-        // Convert them to floats in [0, 1)
-        // This is a standard bit-magic trick
-        // 1. Mask to get 23 bits of randomness
-        // 2. Add the bits for '1.0' (which is 0x3F800000)
-        // 3. Subtract 1.0 to get the range [0, 1)
-        float32x4_t f = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(u, vdupq_n_u32(0x007FFFFF)), vdupq_n_u32(0x3F800000)));
-        f = vsubq_f32(f, vdupq_n_f32(1.0f));
-        uint32x4_t zeros_mask = vceqq_f32(f, vdupq_n_f32(0.0f));
-        float32x4_t tiny = vdupq_n_f32(1e-7f);
-        f = vbslq_f32(zeros_mask, tiny, f);
-        return f;
+        const uint32x4_t u = next_u32();
+        const uint32x4_t odd24 = vorrq_u32(vshrq_n_u32(u, 8), vdupq_n_u32(1u));
+        return vmulq_f32(vcvtq_f32_u32(odd24), vdupq_n_f32(1.0f / 16777216.0f));
     }
 
-
-
-    // Generate 4 parallel standard normal (Z) values
-    // Using the (fast) Ziggurat approximation method
-    // This is complex, so for this project, we'll use a simpler
-    // Box-Muller transform, which requires 2 uniform numbers (u1, u2)
-    // Z1 = sqrt(-2 * log(u1)) * cos(2 * PI * u2)
-    // Z2 = sqrt(-2 * log(u1)) * sin(2 * PI * u2)
-    // To keep it 4-wide, we'll just do 2 Box-Mullers
-    inline float32x4_t next_normal()
+    // Box-Muller transform producing 8 standard normal values (both cos and sin)
+    inline void next_normal_pair(float32x4_t &z1, float32x4_t &z2)
     {
-        const float32x4_t v_pi = vdupq_n_f32(3.1415926535f);
-        const float32x4_t v_two_pi = vmulq_f32(v_pi, vdupq_n_f32(2.0f));
+        const float32x4_t v_two_pi = vdupq_n_f32(6.28318530717958647692f);
         const float32x4_t v_minus_two = vdupq_n_f32(-2.0f);
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
 
-        // Generate 4 uniform random floats [0, 1)
         float32x4_t u1 = next_float();
         float32x4_t u2 = next_float();
 
-        // --- Use SLEEF to get log and sin/cos ---
-        // v_log_u1 = [log(u1[0]), log(u1[1]), log(u1[2]), log(u1[3])]
-        const float32x4_t eps = vdupq_n_f32(1e-7f);
-        u1 = vmaxq_f32(u1, eps);   // ensure u1 >= eps
         float32x4_t v_log_u1 = Sleef_logf4_u35(u1);
         float32x4_t v_rad = vmulq_f32(u2, v_two_pi);
 
-        // sleef_sincosf4_u35 computes sin and cos at the same time!
-        // Sleef_float4_2 v_sincos = Sleef_sincosf4_u35(v_rad);
+        // Sleef_sincosf4_u35 computes sin (.x) and cos (.y) together
         Sleef_float32x4_t_2 v_sincos = Sleef_sincosf4_u35(v_rad);
-        // v_sincos.x holds the 4 sin results
-        // v_sincos.y holds the 4 cos results
 
-        // Common term: sqrt(-2 * log(u1))
-        float32x4_t common = vsqrtq_f32(vmulq_f32(v_minus_two, v_log_u1));
+        float32x4_t v_neg2log = vmaxq_f32(v_zero, vmulq_f32(v_minus_two, v_log_u1));
+        float32x4_t common = vsqrtq_f32(v_neg2log);
 
-        // We now have 8 normal numbers (4 from cos, 4 from sin)
-        // We'll just use the 4 from the 'cos' result
-        // Z = common * cos(rad)
-        return vmulq_f32(common, v_sincos.y);
+        z1 = vmulq_f32(common, v_sincos.y);
+        z2 = vmulq_f32(common, v_sincos.x);
     }
 };
 
 void run_simulation_thread(
-    int N_Thread,
+    std::int64_t N_Thread,
     int thread_id,
-    float S0, float K, float r, float sigma, float T,
-    float &output_thread)
+    std::uint64_t seed,
+    float S0,
+    float K,
+    float r,
+    float sigma,
+    float T,
+    ThreadResult &output_thread)
 {
-    // --- 2. SEED OUR NEW PRNG ---
-    // Use std::random_device for a high-quality, non-deterministic seed
-    PRNG_NEON rng(std::random_device{}() + thread_id);
+    PRNG_NEON rng(seed, thread_id);
 
     // Pre-calculate constants
     const float drift = (r - 0.5f * sigma * sigma) * T;
@@ -153,87 +184,144 @@ void run_simulation_thread(
     const float32x4_t v_drift = vdupq_n_f32(drift);
     const float32x4_t v_vol_sqrt_T = vdupq_n_f32(vol_sqrt_T);
 
-    // Vector register to sum payoffs
-    float32x4_t v_total_payoff = vdupq_n_f32(0.0f);
+    // Double-precision vector accumulators for payoff and payoff^2
+    float64x2_t v_sum_lo = vdupq_n_f64(0.0);
+    float64x2_t v_sum_hi = vdupq_n_f64(0.0);
+    float64x2_t v_sq_lo = vdupq_n_f64(0.0);
+    float64x2_t v_sq_hi = vdupq_n_f64(0.0);
 
-    // Process 4 simulations at a time
-    int i = N_Thread;
-    while (i > 3)
-    {
-        i -= 4;
-
-        // --- 3. FULLY VECTORIZED CALCULATION ---
-
-        // 1. Get 4 parallel Normal (Z) numbers
-        float32x4_t v_Z = rng.next_normal();
-
-        // 2. Calculate 4 parallel ST values
-        // ST = S0 * exp(drift + vol_sqrt_T * Z)
-
-        // term = drift + vol_sqrt_T * Z
+    auto accumulate_4 = [&](float32x4_t v_Z) {
         float32x4_t v_term = vmlaq_f32(v_drift, v_vol_sqrt_T, v_Z);
-
-        // v_exp = exp(term) --- Using SLEEF
         float32x4_t v_exp = Sleef_expf4_u10(v_term);
-
-        // v_ST = S0 * v_exp
         float32x4_t v_ST = vmulq_f32(v_S0, v_exp);
+        float32x4_t v_payoff = vmaxq_f32(v_zero, vsubq_f32(v_ST, v_K));
 
-        // 3. Calculate 4 parallel payoffs
-        // payoff = max(0, ST - K)
-        float32x4_t v_payoff = vsubq_f32(v_ST, v_K);
-        v_payoff = vmaxq_f32(v_zero, v_payoff);
+        float64x2_t p_lo = vcvt_f64_f32(vget_low_f32(v_payoff));
+        float64x2_t p_hi = vcvt_f64_f32(vget_high_f32(v_payoff));
+        v_sum_lo = vaddq_f64(v_sum_lo, p_lo);
+        v_sum_hi = vaddq_f64(v_sum_hi, p_hi);
+        v_sq_lo = vfmaq_f64(v_sq_lo, p_lo, p_lo);
+        v_sq_hi = vfmaq_f64(v_sq_hi, p_hi, p_hi);
+    };
 
-        // 4. Add to total
-        v_total_payoff = vaddq_f32(v_total_payoff, v_payoff);
-    }
-
-    // Sum the 4 lanes of the total payoff vector
-    float total_thread_output = vaddvq_f32(v_total_payoff);
-
-    // Process any remaining simulations (if N isn't divisible by 4)
-    while (i > 0)
+    // Process 8 simulations per Box-Muller pair (using both cos and sin)
+    std::int64_t remaining = N_Thread;
+    while (remaining >= 8)
     {
-        i--;
-        // Use the scalar logic from pricer_neon.cpp
-        // (Note: we could get 1 scalar number from rng, but this is simpler)
-        std::normal_distribution<float> scalar_dist(0.0f, 1.0f);
-        std::mt19937 scalar_gen(std::random_device{}() + i);
-        float Z = scalar_dist(scalar_gen);
-        float ST = S0 * std::exp(drift + vol_sqrt_T * Z);
-        total_thread_output += std::max(0.0f, ST - K);
+        float32x4_t z1, z2;
+        rng.next_normal_pair(z1, z2);
+        accumulate_4(z1);
+        accumulate_4(z2);
+        remaining -= 8;
     }
 
-    output_thread = total_thread_output;
+    if (remaining >= 4)
+    {
+        float32x4_t z1, z2;
+        rng.next_normal_pair(z1, z2);
+        (void)z2;
+        accumulate_4(z1);
+        remaining -= 4;
+    }
+
+    double total_sum = vgetq_lane_f64(v_sum_lo, 0) + vgetq_lane_f64(v_sum_lo, 1)
+                     + vgetq_lane_f64(v_sum_hi, 0) + vgetq_lane_f64(v_sum_hi, 1);
+    double total_sum_sq = vgetq_lane_f64(v_sq_lo, 0) + vgetq_lane_f64(v_sq_lo, 1)
+                        + vgetq_lane_f64(v_sq_hi, 0) + vgetq_lane_f64(v_sq_hi, 1);
+
+    // Process remaining 0..3 simulations with a single per-thread scalar generator
+    if (remaining > 0)
+    {
+        std::uint64_t tail_state = seed ^ ((static_cast<std::uint64_t>(thread_id) + 1ULL) * 0x517cc1b727220a95ULL);
+        std::seed_seq tail_seq{
+            static_cast<std::uint32_t>(splitmix64(tail_state)),
+            static_cast<std::uint32_t>(splitmix64(tail_state))
+        };
+        std::mt19937 scalar_gen(tail_seq);
+        std::normal_distribution<float> scalar_dist(0.0f, 1.0f);
+
+        while (remaining > 0)
+        {
+            --remaining;
+            float Z = scalar_dist(scalar_gen);
+            float ST = S0 * std::exp(drift + vol_sqrt_T * Z);
+            double payoff = static_cast<double>(std::max(0.0f, ST - K));
+            total_sum += payoff;
+            total_sum_sq += payoff * payoff;
+        }
+    }
+
+    output_thread.sum = total_sum;
+    output_thread.sum_sq = total_sum_sq;
 }
 
-// --- The main() function is IDENTICAL to pricer_neon.cpp ---
-// (I've increased N to 100 million to see the speedup)
-int main()
+int main(int argc, char *argv[])
 {
     const float S0 = 100.0f;
     const float K = 105.0f;
     const float r = 0.05f;
     const float sigma = 0.2f;
     const float T = 1.0f;
-    const int N = 10e6; // 10million
 
-    const int no_of_Avaliable_threads = std::thread::hardware_concurrency();
-    const int num_pre_threads = N / no_of_Avaliable_threads;
+    std::int64_t N = 10000000;
+    std::uint64_t seed = 0;
+    bool has_seed = false;
 
-    std::vector<std::thread> threads(no_of_Avaliable_threads);
-    std::vector<float> partial_outputs(no_of_Avaliable_threads);
+    if (argc > 3) {
+        std::cerr << "Usage: " << argv[0] << " [paths] [seed]\n";
+        return 1;
+    }
+    if (argc >= 2 && !parse_positive_int64(argv[1], N)) {
+        std::cerr << "Invalid path count: " << argv[1] << "\n";
+        return 1;
+    }
+    if (argc >= 3) {
+        if (!parse_seed(argv[2], seed)) {
+            std::cerr << "Invalid seed: " << argv[2] << "\n";
+            return 1;
+        }
+        has_seed = true;
+    }
+    if (!has_seed) {
+        std::random_device rd;
+        seed = (static_cast<std::uint64_t>(rd()) << 32) | static_cast<std::uint64_t>(rd());
+    }
+
+    unsigned int hw_threads = std::thread::hardware_concurrency();
+    if (hw_threads == 0) {
+        hw_threads = 1;
+    }
+    const int num_threads = static_cast<int>(std::min<std::int64_t>(hw_threads, N));
+    const std::int64_t base_paths = N / num_threads;
+    const std::int64_t remainder = N % num_threads;
+
+    std::vector<std::thread> threads(num_threads);
+    std::vector<ThreadResult> partial_outputs(num_threads);
 
     std::cout << "--- Fully Vectorized (NEON + SLEEF) Monte Carlo ---" << std::endl;
     std::cout << "Total Simulations: " << N << std::endl;
-    std::cout << "Using " << no_of_Avaliable_threads << " threads" << std::endl;
-    std::cout << "Sims per thread:   " << num_pre_threads << std::endl;
+    std::cout << "Using " << num_threads << " threads" << std::endl;
+    std::cout << "Sims per thread:   " << base_paths << std::endl;
 
-    auto start = std::chrono::high_resolution_clock::now();
+    auto start = std::chrono::steady_clock::now();
 
-    for (int i = 0; i < no_of_Avaliable_threads; i++)
+    std::int64_t total_paths = 0;
+    for (int i = 0; i < num_threads; ++i)
     {
-        threads[i] = std::thread(run_simulation_thread, num_pre_threads, i, S0, K, r, sigma, T, std::ref(partial_outputs[i]));
+        std::int64_t thread_paths = base_paths + (static_cast<std::int64_t>(i) < remainder ? 1 : 0);
+        total_paths += thread_paths;
+        threads[i] = std::thread(
+            run_simulation_thread,
+            thread_paths,
+            i,
+            seed,
+            S0,
+            K,
+            r,
+            sigma,
+            T,
+            std::ref(partial_outputs[i])
+        );
     }
 
     for (std::thread &it : threads)
@@ -241,15 +329,37 @@ int main()
         it.join();
     }
 
-    float total_payoff = std::accumulate(partial_outputs.begin(), partial_outputs.end(), 0.0f);
-    float mean_payoff = total_payoff / N;
-    float option_price = mean_payoff * std::exp(-r * T);
+    double total_payoff = 0.0;
+    double total_payoff_sq = 0.0;
+    for (const ThreadResult &it : partial_outputs)
+    {
+        total_payoff += it.sum;
+        total_payoff_sq += it.sum_sq;
+    }
 
-    auto end = std::chrono::high_resolution_clock::now();
+    const double discount = std::exp(-static_cast<double>(r) * static_cast<double>(T));
+    double mean_payoff = total_payoff / static_cast<double>(total_paths);
+    double option_price = mean_payoff * discount;
+    double stderr_price = 0.0;
+    if (total_paths > 1) {
+        double variance = (total_payoff_sq - static_cast<double>(total_paths) * mean_payoff * mean_payoff) / static_cast<double>(total_paths - 1);
+        if (variance < 0.0) {
+            variance = 0.0;
+        }
+        stderr_price = discount * std::sqrt(variance / static_cast<double>(total_paths));
+    }
+
+    auto end = std::chrono::steady_clock::now();
     std::chrono::duration<double> duration = end - start;
 
     std::cout << "Option Price:      " << option_price << std::endl;
     std::cout << "Time Elapsed:    " << duration.count() << " seconds" << std::endl;
+    std::cout << std::fixed << std::setprecision(6)
+              << "price=" << option_price
+              << " stderr=" << stderr_price
+              << " paths=" << total_paths
+              << " seconds=" << duration.count() << std::endl;
 
     return 0;
 }
+
